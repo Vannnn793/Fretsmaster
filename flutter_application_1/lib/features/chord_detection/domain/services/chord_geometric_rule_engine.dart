@@ -167,34 +167,35 @@ class ChordGeometricRuleEngine {
     // PEMBEDA UTAMA (Tinggi Senar / Posisi Vertikal Relatif):
     // - Pada E Mayor: Jari Tengah menekan senar 5 (atas), Ring senar 4.
     // - Pada Am: Seluruh blok digeser turun ke senar 4, 3, dan Telunjuk di senar 2 (bawah).
-    //   Pembeda dari C: Pada Am, jari manis dan jari tengah sama-sama di Fret 2 (dMidRng rapat < 0.28, dIdxRng < 0.32).
-    //   Jika dIdxRng besar (> 0.38) atau dMidRng melebar (> 0.28), itu adalah Chord C!
-    final isMidRngFret2Pair = dMidRng < 0.28 && (rngTip[1] - midTip[1]).abs() < 0.14 && dIdxRng < 0.34;
+    //   Pembeda dari C & Dm: Pada Am, jari manis dan jari tengah sama-sama di Fret 2 (dMidRng rapat < 0.26, dIdxRng < 0.34).
+    //   Pada C atau Dm, jari manis melangkah ke Fret 3 sehingga jaraknya ke telunjuk/tengah lebih besar.
+    final isMidRngFret2Pair = dMidRng < 0.26 && (rngTip[1] - midTip[1]).abs() < 0.15 && dIdxRng < 0.34;
 
     if (isMidRngFret2Pair) {
-      final hasFret1Index = dIdxMid > 0.16 && dIdxMid < 0.48;
+      final hasFret1Index = dIdxMid > 0.15 && dIdxMid < 0.45;
 
-      if (!hasFret1Index || extIdx > 0.78) {
+      if (!hasFret1Index || extIdx > 0.97) {
         // Telunjuk terbuka/tidak menekan -> E Minor (Em)
         scores['Em'] = 0.90;
-        scores['E'] = 0.25;
-        scores['Am'] = 0.20;
+        scores['E'] = 0.22;
+        scores['Am'] = 0.18;
         hints['Em'] = 'Hanya jari tengah dan manis di fret 2 (akord Em).';
       } else {
         // Telunjuk aktif di Fret 1: Bedakan E Mayor vs A Minor
-        // Bandingkan tinggi jari telunjuk dan tengah terhadap sumbu vertikal
-        // Pada E, middle finger berada tinggi di senar 5 (jarak vertikal ke telunjuk lebih besar)
+        // Bandingkan tinggi jari telunjuk dan tengah terhadap sumbu vertikal & posisi X
         final verticalOffset = (idxTip[1] - midTip[1]).abs();
 
-        if (verticalOffset < 0.08 || idxTip[0] > midTip[0]) {
+        // Pada E Mayor, posisi jari bergeser ke senar bass (midTip[0] > 0.10) dan jarak vertikal ke telunjuk lebih rapat (< 0.24)
+        final isBassShifted = midTip[0] > 0.10 || verticalOffset < 0.24 || idxTip[0] > midTip[0];
+        if (isBassShifted) {
           // Telunjuk berada di senar 3 dekat tengah (E Mayor)
           scores['E'] = 0.88;
-          scores['Am'] = 0.45;
+          scores['Am'] = 0.28;
           hints['E'] = 'Formasi senar 3, 4, 5 mengonfirmasi akord E mayor.';
         } else {
           // Telunjuk berada di senar 2 bawah (A Minor)
           scores['Am'] = 0.88;
-          scores['E'] = 0.45;
+          scores['E'] = 0.28;
           hints['Am'] = 'Formasi senar 2, 3, 4 mengonfirmasi akord Am.';
         }
       }
@@ -205,11 +206,11 @@ class ChordGeometricRuleEngine {
     // -------------------------------------------------------------
     // Pada D Mayor: Telunjuk dan Tengah keduanya berada di Fret 2 (senar 3 dan 1),
     //               ketinggian vertikal telunjuk dan tengah hampir sejajar (diff < 0.12).
-    // Pada D Minor: Telunjuk berada di Fret 1 senar 1 (jauh lebih maju ke Fret 1,
-    //               sehingga ketinggian vertikal telunjuk terhadap jari tengah > 0.20).
+    // Pada D Minor: Telunjuk berada di Fret 1 senar 1 dan Manis di Fret 3 senar 2
+    //               (2 fret terpisah sehingga dIdxRng > 0.30, bukan berpasangan di Fret 2 seperti Am).
     final dTriangleMax = math.max(dIdxMid, math.max(dMidRng, dIdxRng));
-    if (dTriangleMax < 0.52 && dMidRng < 0.38) {
-      final isIndexFret1 = (idxTip[1] - midTip[1]) > 0.15 || dIdxRng > 0.28;
+    if (dTriangleMax < 0.52 && dMidRng < 0.38 && !isMidRngFret2Pair) {
+      final isIndexFret1 = ((idxTip[1] - midTip[1]) > 0.15 || dIdxRng > 0.30) && dIdxRng > 0.30;
       if (isIndexFret1) {
         final scoreDm = ((0.56 - dTriangleMax) / 0.20).clamp(0.0, 0.95);
         scores['Dm'] = scoreDm;
@@ -294,7 +295,7 @@ class ChordGeometricRuleEngine {
       final pRule = ruleScores[chord] ?? 0.08;
       final pFret = fretboardScores != null ? (fretboardScores[chord] ?? 0.10) : 0.0;
 
-      final penalty = (pRule < 0.08) ? 0.40 : 1.0;
+      final penalty = (pRule <= 0.10) ? 0.40 : 1.0;
 
       double val;
       if (fretboardScores != null && fretboardScores.isNotEmpty) {

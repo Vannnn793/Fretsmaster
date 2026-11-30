@@ -31,18 +31,23 @@ class TemporalSmoother {
     return smoothed;
   }
 
+  /// Mendapatkan top-N chord dengan probabilitas moving average tertinggi.
+  List<MapEntry<String, double>> getTopSmoothedChords(
+    Map<String, double> currentProbabilities, {
+    int topN = 2,
+  }) {
+    final smoothed = smoothProbabilities(currentProbabilities);
+    if (smoothed.isEmpty) return const [];
+
+    final sorted = smoothed.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return sorted.take(topN).toList();
+  }
+
   /// Mendapatkan chord dengan probabilitas moving average tertinggi beserta confidence-nya.
   MapEntry<String, double>? getTopSmoothedChord(Map<String, double> currentProbabilities) {
-    final smoothed = smoothProbabilities(currentProbabilities);
-    if (smoothed.isEmpty) return null;
-
-    MapEntry<String, double>? top;
-    for (final entry in smoothed.entries) {
-      if (top == null || entry.value > top.value) {
-        top = entry;
-      }
-    }
-    return top;
+    final topList = getTopSmoothedChords(currentProbabilities, topN: 1);
+    return topList.isEmpty ? null : topList.first;
   }
 
   /// Membersihkan riwayat window ketika kamera di-pause atau tangan hilang.

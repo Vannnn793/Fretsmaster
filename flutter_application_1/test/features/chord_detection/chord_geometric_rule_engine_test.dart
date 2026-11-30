@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fretmaster/core/utils/temporal_smoother.dart';
 import 'package:fretmaster/features/chord_detection/data/datasources/tflite_mlp_vision_data_source.dart';
 import 'package:fretmaster/features/chord_detection/domain/services/chord_geometric_rule_engine.dart';
 
@@ -84,6 +85,15 @@ void main() {
       expect(eval.ruleScores['E']!, greaterThan(eval.ruleScores['Am']!));
     });
 
+    test('Mengevaluasi template chord Am dan memastikan tidak ketuker dengan Dm', () {
+      final amLandmarks = dataSourceHelper.generateChordLandmarks('Am');
+      final eval = ruleEngine.evaluate(amLandmarks);
+
+      expect(eval.ruleScores['Am']!, greaterThanOrEqualTo(0.80));
+      expect(eval.ruleScores['Am']!, greaterThan(eval.ruleScores['Dm']!));
+      expect(eval.ruleScores['Dm']!, lessThan(0.25));
+    });
+
     test('fuseWithMlProbabilities menstabilkan probabilitas dan menyelesaikan ambiguitas', () {
       // Skenario: MLP ragu antara C (45%) dan Am (45%)
       final mlProbs = {
@@ -115,6 +125,43 @@ void main() {
       // Total probabilitas ternormalisasi mendekati 1.0
       final total = fused.values.reduce((a, b) => a + b);
       expect(total, closeTo(1.0, 0.01));
+    });
+
+    test('fuseWithMlProbabilities memberi penalti ke Am jika ruleScore rendah (<= 0.10)', () {
+      final mlProbs = {
+        'Am': 0.55,
+        'C': 0.40,
+      };
+      final ruleScores = {
+        'Am': 0.08,
+        'C': 0.75,
+      };
+      final fretboardScores = {
+        'Am': 0.30,
+        'C': 0.85,
+      };
+
+      final fused = ruleEngine.fuseWithMlProbabilities(
+        mlProbs,
+        ruleScores,
+        fretboardScores: fretboardScores,
+        mlWeight: 0.30,
+        ruleWeight: 0.25,
+        fretboardWeight: 0.45,
+      );
+
+      expect(fused['C']!, greaterThan(fused['Am']!));
+    });
+
+    test('TemporalSmoother.getTopSmoothedChords mengembalikan top-2 terurut', () {
+      final smoother = TemporalSmoother(windowSize: 3);
+      smoother.getTopSmoothedChords({'Am': 0.35, 'E': 0.32, 'C': 0.10});
+      final top2 = smoother.getTopSmoothedChords({'Am': 0.36, 'E': 0.33, 'C': 0.10});
+
+      expect(top2.length, 2);
+      expect(top2[0].key, 'Am');
+      expect(top2[1].key, 'E');
+      expect(top2[0].value - top2[1].value, lessThan(0.08));
     });
   });
 }

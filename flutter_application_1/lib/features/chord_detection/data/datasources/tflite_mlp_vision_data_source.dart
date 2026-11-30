@@ -169,8 +169,7 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
       }
 
       _smoother.clear();
-    _lastValidResult = null;
-    _consecutiveNoHandFrames = 0;
+      _consecutiveNoHandFrames = 0;
       _lastValidResult = null;
       stopwatch.stop();
       return ChordDetectionResult.noHand(
@@ -252,44 +251,51 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
       anchor: _anchor,
     );
 
-    // 7. Tri-Modal Fusion: Bobot AI (42%) + Geometri Biomekanika (23%) + Posisi Fisik Fretboard (35%)
+    // 7. Tri-Modal Fusion: Bobot AI (30%) + Geometri Biomekanika (25%) + Posisi Fisik Fretboard (45%)
     final fusedProbabilities = _ruleEngine.fuseWithMlProbabilities(
       rawProbabilities,
       geoEvaluation.ruleScores,
       fretboardScores: fretboardEvaluation.chordScores,
-      mlWeight: 0.42,
-      ruleWeight: 0.23,
-      fretboardWeight: 0.35,
+      mlWeight: 0.30,
+      ruleWeight: 0.25,
+      fretboardWeight: 0.45,
     );
 
     stopwatch.stop();
 
-    // 8. Temporal Smoothing pada probabilitas hasil fusi (Moving average jendela N-frame agar anti-flicker)
-    final topEntry = _smoother.getTopSmoothedChord(fusedProbabilities);
+    // 8. Temporal Smoothing + Confidence Gap Filtering (mencegah fallback bias ke satu akord)
+    final topChords = _smoother.getTopSmoothedChords(fusedProbabilities, topN: 2);
+    final topEntry = topChords.isNotEmpty ? topChords[0] : null;
+    final secondEntry = topChords.length > 1 ? topChords[1] : null;
+
     final topChord = topEntry?.key ?? '---';
     final smoothedConfidence = topEntry?.value ?? 0.0;
+    final secondConfidence = secondEntry?.value ?? 0.0;
+    final confidenceGap = smoothedConfidence - secondConfidence;
 
-    // Untuk klasifikasi 9-akord, peluang acak adalah 1/9 = 11.1%.
-    // Probabilitas tersaring >= 25% menandakan akord dominan yang kuat.
-    final isChordDetected = smoothedConfidence >= 0.25;
+    // Untuk klasifikasi 10-akord, akord harus unggul jelas (>= 25%) DAN punya selisih >= 6% dari runner-up.
+    final isClearWinner = smoothedConfidence >= 0.25 && (secondEntry == null || confidenceGap >= 0.06);
     final displayConfidence = math.min(1.0, smoothedConfidence * 1.35);
 
     String hint;
     HandFramingStatus framing;
 
-    if (isChordDetected) {
+    if (isClearWinner) {
       framing = HandFramingStatus.ok;
       final geoHint = geoEvaluation.diagnosticHint;
       hint = '${fretboardEvaluation.fretboardSummary} | $geoHint';
+    } else if (smoothedConfidence >= 0.25 && secondEntry != null) {
+      framing = HandFramingStatus.poorLightingOrBlur;
+      hint = 'Posisi jari masih mirip antara $topChord dan ${secondEntry.key}. Perjelas posisi jari di fretboard.';
     } else {
       framing = HandFramingStatus.poorLightingOrBlur;
       hint = 'Posisikan jari di fret & senar sesuai diagram fretboard.';
     }
 
     final detectionResult = ChordDetectionResult(
-      chordName: isChordDetected ? topChord : 'Mencari...',
+      chordName: isClearWinner ? topChord : 'Mencari...',
       confidence: displayConfidence,
-      isChord: isChordDetected,
+      isChord: isClearWinner,
       rawProbabilities: fusedProbabilities,
       landmarks: joints, // Koordinat 21 sendi nyata hasil MediaPipe
       framingStatus: framing,
@@ -299,7 +305,7 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
       fretboardContext: fretboardEvaluation,
     );
 
-    if (isChordDetected) {
+    if (isClearWinner) {
       _lastValidResult = detectionResult;
     }
 

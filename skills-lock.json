@@ -42,6 +42,13 @@
       "sourceType": "github",
       "skillPath": "skills/antislop-ui/SKILL.md",
       "computedHash": "09c3efcee47866061a1609e298068941eb1d35e73eea95ae67ea2453be3951a9"
+    },
+    "codebase-indexing": {
+      "source": "pdkproitf/pair-me",
+      "commit": "5bafd07a52f4eea2454ba22b0d8816f95dbb16f1",
+      "sourceType": "github",
+      "skillPath": "skills/engineers/codebase-indexing/SKILL.md",
+      "computedHash": "fa7513e072915a6502152f228a8aecd3fa54b6cd8f9256dacc302066868cd65a"
     }
   }
 }

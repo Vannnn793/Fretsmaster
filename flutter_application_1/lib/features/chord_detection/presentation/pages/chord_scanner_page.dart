@@ -6,10 +6,12 @@ import 'package:permission_handler/permission_handler.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../domain/entities/chord_guide.dart';
 import '../../domain/entities/fretboard_context.dart';
+import '../../domain/services/confusion_matrix_evaluator.dart';
 import '../bloc/chord_detection_bloc.dart';
 import '../bloc/chord_detection_event.dart';
 import '../bloc/chord_detection_state.dart';
 import '../widgets/camera_framing_guide.dart';
+import '../widgets/evaluation_matrix_panel.dart';
 import '../widgets/finger_guide_overlay.dart';
 import '../widgets/friendly_position_hints.dart';
 
@@ -30,6 +32,13 @@ class _ChordScannerPageState extends State<ChordScannerPage>
   bool _cameraInitialized = false;
   bool _isTorchOn = false;
   bool _showAnchorControls = false;
+  bool _showEvaluationControls = false;
+  bool _isAutoRecording = false;
+  int _autoRecordedCount = 0;
+  static const int _autoRecordTarget = 20;
+  String _activeGroundTruth = 'Am';
+  int _lastRecordedFrameNumber = -1;
+  final ConfusionMatrixEvaluator _evaluator = ConfusionMatrixEvaluator();
   String? _errorMessage;
 
   @override
@@ -38,6 +47,7 @@ class _ChordScannerPageState extends State<ChordScannerPage>
     WidgetsBinding.instance.addObserver(this);
     context.read<ChordDetectionBloc>().add(const InitializeChordDetection());
     if (widget.initialTargetChord != null) {
+      _activeGroundTruth = widget.initialTargetChord!.name;
       context.read<ChordDetectionBloc>().add(SetTargetChordGuide(widget.initialTargetChord));
     }
     _initCamera();
@@ -156,6 +166,70 @@ class _ChordScannerPageState extends State<ChordScannerPage>
     super.dispose();
   }
 
+  void _openTargetChordPicker(String? currentTargetName) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (_) => TargetChordPickerSheet(
+        selectedChordName: currentTargetName,
+        onSelected: (guide) {
+          context.read<ChordDetectionBloc>().add(SetTargetChordGuide(guide));
+          if (guide != null) {
+            setState(() => _activeGroundTruth = guide.name);
+          }
+        },
+      ),
+    );
+  }
+
+  void _openMatrixReportModal() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => ConfusionMatrixReportSheet(
+        evaluator: _evaluator,
+        onClear: () => setState(() {
+          _evaluator.clear();
+          _isAutoRecording = false;
+          _autoRecordedCount = 0;
+        }),
+      ),
+    );
+  }
+
+  void _toggleAutoRecord() {
+    if (_isAutoRecording) {
+      setState(() {
+        _isAutoRecording = false;
+        _autoRecordedCount = 0;
+      });
+      return;
+    }
+    final guide = BuiltInChordGuides.get(_activeGroundTruth);
+    if (guide != null) {
+      context.read<ChordDetectionBloc>().add(SetTargetChordGuide(guide));
+    }
+    setState(() {
+      _isAutoRecording = true;
+      _autoRecordedCount = 0;
+      _lastRecordedFrameNumber = -1;
+    });
+  }
+
+  void _recordSingleSample(ChordDetectionReady? readyState) {
+    final result = readyState?.latestResult;
+    if (result == null) return;
+    setState(() {
+      _evaluator.recordSample(
+        actualChord: _activeGroundTruth,
+        rawPredictedChord: result.chordName,
+        isChordDetected: result.isChord,
+        inferenceTimeMs: result.inferenceTimeMs,
+      );
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -170,6 +244,37 @@ class _ChordScannerPageState extends State<ChordScannerPage>
                   backgroundColor: AppColors.error,
                 ),
               );
+              return;
+            }
+            if (_isAutoRecording &&
+                state is ChordDetectionReady &&
+                state.latestResult != null &&
+                state.totalFramesProcessed != _lastRecordedFrameNumber) {
+              _lastRecordedFrameNumber = state.totalFramesProcessed;
+              final result = state.latestResult!;
+              _evaluator.recordSample(
+                actualChord: _activeGroundTruth,
+                rawPredictedChord: result.chordName,
+                isChordDetected: result.isChord,
+                inferenceTimeMs: result.inferenceTimeMs,
+              );
+              final nextCount = _autoRecordedCount + 1;
+              if (nextCount >= _autoRecordTarget) {
+                setState(() {
+                  _isAutoRecording = false;
+                  _autoRecordedCount = 0;
+                });
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      '$_autoRecordTarget sampel untuk chord $_activeGroundTruth selesai direkam!',
+                    ),
+                    backgroundColor: AppColors.success,
+                  ),
+                );
+              } else {
+                setState(() => _autoRecordedCount = nextCount);
+              }
             }
           },
           builder: (context, state) {
@@ -271,46 +376,66 @@ class _ChordScannerPageState extends State<ChordScannerPage>
                       ),
                       const SizedBox(width: 12),
                       Expanded(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                          decoration: BoxDecoration(
-                            color: AppColors.surface.withValues(alpha: 0.85),
-                            borderRadius: BorderRadius.circular(24),
-                            border: Border.all(
-                              color: isMatched ? AppColors.success : AppColors.surfaceBorder,
-                              width: 1.5,
+                        child: GestureDetector(
+                          onTap: () => _openTargetChordPicker(targetChord?.name),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: AppColors.surface.withValues(alpha: 0.85),
+                              borderRadius: BorderRadius.circular(24),
+                              border: Border.all(
+                                color: isMatched ? AppColors.success : AppColors.surfaceBorder,
+                                width: 1.5,
+                              ),
                             ),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                isMatched ? Icons.check_circle : Icons.music_note,
-                                color: isMatched ? AppColors.success : AppColors.primary,
-                                size: 18,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  targetChord != null
-                                      ? 'Target: ${targetChord.name} (${targetChord.fullName})'
-                                      : 'Mode Bebas (Semua Akord)',
-                                  style: const TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: AppColors.textPrimary,
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  isMatched ? Icons.check_circle : Icons.music_note,
+                                  color: isMatched ? AppColors.success : AppColors.primary,
+                                  size: 18,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    targetChord != null
+                                        ? 'Target: ${targetChord.name} (${targetChord.fullName})'
+                                        : 'Mode Bebas (Tap pilih Target)',
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppColors.textPrimary,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                const Icon(
+                                  Icons.keyboard_arrow_down_rounded,
+                                  color: AppColors.textSecondary,
+                                  size: 18,
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 12),
+                      const SizedBox(width: 8),
+                      _CircleIconButton(
+                        icon: Icons.analytics_outlined,
+                        iconColor: _showEvaluationControls ? AppColors.primary : AppColors.textPrimary,
+                        onTap: () => setState(() {
+                          _showEvaluationControls = !_showEvaluationControls;
+                          if (_showEvaluationControls) _showAnchorControls = false;
+                        }),
+                      ),
+                      const SizedBox(width: 8),
                       _CircleIconButton(
                         icon: Icons.tune_rounded,
                         iconColor: _showAnchorControls ? AppColors.primary : AppColors.textPrimary,
-                        onTap: () => setState(() => _showAnchorControls = !_showAnchorControls),
+                        onTap: () => setState(() {
+                          _showAnchorControls = !_showAnchorControls;
+                          if (_showAnchorControls) _showEvaluationControls = false;
+                        }),
                       ),
                       const SizedBox(width: 8),
                       _CircleIconButton(
@@ -345,7 +470,7 @@ class _ChordScannerPageState extends State<ChordScannerPage>
                   ),
                 ),
 
-                // 6. Friendly Position Hints Card atau Panel Kalibrasi Anchor Fretboard di Bawah
+                // 6. Friendly Position Hints Card, Evaluasi Matrix, atau Panel Kalibrasi Anchor di Bawah
                 Positioned(
                   left: 0,
                   right: 0,
@@ -358,10 +483,27 @@ class _ChordScannerPageState extends State<ChordScannerPage>
                           },
                           onClose: () => setState(() => _showAnchorControls = false),
                         )
-                      : FriendlyPositionHints(
-                          detectionResult: latestResult,
-                          isTargetMatched: isMatched,
-                        ),
+                      : _showEvaluationControls
+                          ? EvaluationControlPanel(
+                              evaluator: _evaluator,
+                              activeGroundTruth: _activeGroundTruth,
+                              isAutoRecording: _isAutoRecording,
+                              autoRecordedCount: _autoRecordedCount,
+                              autoRecordTarget: _autoRecordTarget,
+                              onGroundTruthChanged: (chord) {
+                                setState(() => _activeGroundTruth = chord);
+                                final guide = BuiltInChordGuides.get(chord);
+                                context.read<ChordDetectionBloc>().add(SetTargetChordGuide(guide));
+                              },
+                              onToggleAutoRecord: _toggleAutoRecord,
+                              onRecordSingleSample: () => _recordSingleSample(readyState),
+                              onOpenMatrixModal: _openMatrixReportModal,
+                              onClose: () => setState(() => _showEvaluationControls = false),
+                            )
+                          : FriendlyPositionHints(
+                              detectionResult: latestResult,
+                              isTargetMatched: isMatched,
+                            ),
                 ),
               ],
             );

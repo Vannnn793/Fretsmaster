@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
+from sklearn.utils.class_weight import compute_class_weight
 import tensorflow as tf
 from tensorflow.keras import layers, models, callbacks
 
@@ -120,11 +121,20 @@ def train_mlp():
         )
     ]
     
+    # Hitung class weight agar kelas dengan foto asli lebih sedikit tidak bias/mendominasi
+    class_weights_arr = compute_class_weight(
+        class_weight='balanced',
+        classes=np.unique(y_train),
+        y=y_train,
+    )
+    class_weight_dict = {int(cls): float(w) for cls, w in zip(np.unique(y_train), class_weights_arr)}
+
     history = model.fit(
         X_train, y_train,
         validation_data=(X_val, y_val),
         epochs=70,
         batch_size=32,
+        class_weight=class_weight_dict,
         callbacks=cbs,
         verbose=1
     )
