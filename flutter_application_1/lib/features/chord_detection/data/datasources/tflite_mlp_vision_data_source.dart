@@ -219,17 +219,75 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
     }
     if (scale < 1e-4) scale = 1.0;
 
-    // Susun vektor 63-fitur terstandardisasi
-    final features = List<double>.filled(63, 0.0);
+    // Susun vektor 83-fitur (63 koordinat ternormalisasi + 20 fitur geometri eksplisit,
+    // 100% sinkron dengan extract_landmarks.py)
+    final norm21 = List<List<double>>.generate(21, (i) {
+      return [
+        translated[i][0] / scale,
+        translated[i][1] / scale,
+        translated[i][2] / scale,
+      ];
+    });
+
+    final features = List<double>.filled(83, 0.0);
     for (int i = 0; i < 21; i++) {
-      features[i * 3] = translated[i][0] / scale;
-      features[i * 3 + 1] = translated[i][1] / scale;
-      features[i * 3 + 2] = translated[i][2] / scale;
+      features[i * 3] = norm21[i][0];
+      features[i * 3 + 1] = norm21[i][1];
+      features[i * 3 + 2] = norm21[i][2];
     }
 
-    // 4. Inferensi Klasifikasi Akord menggunakan MLP Ringan (chord_model.tflite)
+    double cosineAngle(int a0, int a1, int b0, int b1) {
+      final ax = norm21[a1][0] - norm21[a0][0];
+      final ay = norm21[a1][1] - norm21[a0][1];
+      final az = norm21[a1][2] - norm21[a0][2];
+      final bx = norm21[b1][0] - norm21[b0][0];
+      final by = norm21[b1][1] - norm21[b0][1];
+      final bz = norm21[b1][2] - norm21[b0][2];
+      final na = math.sqrt(ax * ax + ay * ay + az * az);
+      final nb = math.sqrt(bx * bx + by * by + bz * bz);
+      if (na < 1e-6 || nb < 1e-6) return 1.0;
+      return ((ax * bx + ay * by + az * bz) / (na * nb)).clamp(-1.0, 1.0);
+    }
+
+    double dist2D(int i, int j) {
+      final dx = norm21[i][0] - norm21[j][0];
+      final dy = norm21[i][1] - norm21[j][1];
+      return math.sqrt(dx * dx + dy * dy);
+    }
+
+    // 5 sudut tekukan sendi (cosinus)
+    features[63] = cosineAngle(1, 2, 2, 4);
+    features[64] = cosineAngle(5, 6, 6, 8);
+    features[65] = cosineAngle(9, 10, 10, 12);
+    features[66] = cosineAngle(13, 14, 14, 16);
+    features[67] = cosineAngle(17, 18, 18, 20);
+
+    // 6 jarak Euclidean 2D antar-ujung jari (kebal noise sumbu-Z)
+    features[68] = dist2D(8, 12);
+    features[69] = dist2D(12, 16);
+    features[70] = dist2D(16, 20);
+    features[71] = dist2D(8, 16);
+    features[72] = dist2D(12, 20);
+    features[73] = dist2D(8, 20);
+
+    // 4 jarak ujung jari ke wrist (0)
+    features[74] = dist2D(8, 0);
+    features[75] = dist2D(12, 0);
+    features[76] = dist2D(16, 0);
+    features[77] = dist2D(20, 0);
+
+    // 5 offset relatif 2D (dx, dy) antar-ujung jari
+    features[78] = norm21[8][0] - norm21[12][0];
+    features[79] = norm21[8][1] - norm21[12][1];
+    features[80] = norm21[12][0] - norm21[16][0];
+    features[81] = norm21[12][1] - norm21[16][1];
+    features[82] = norm21[8][1] - norm21[16][1];
+
+    // 4. Inferensi Klasifikasi Akord menggunakan Residual MLP (chord_model.tflite)
+    final inputDim = _mlpInterpreter!.getInputTensor(0).shape.last;
+    final mlpInput = inputDim == 63 ? features.sublist(0, 63) : features;
     final chordOutput = [List<double>.filled(_labels.length, 0.0)];
-    _mlpInterpreter!.run([features], chordOutput);
+    _mlpInterpreter!.run([mlpInput], chordOutput);
 
     final rawProbabilities = <String, double>{};
     for (int i = 0; i < _labels.length; i++) {

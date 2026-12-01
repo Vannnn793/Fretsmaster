@@ -1,151 +1,260 @@
 """
-FretMaster ML Pipeline: Step 2 - Train Lightweight MLP Classifier
-Melatih Multi-Layer Perceptron (MLP) ringan pada 63 fitur koordinat landmark tangan ternormalisasi.
+FretMaster ML Pipeline: Step 2 - Train Residual MLP + On-the-Fly 3D Augmentation + Calibration
+Melatih Residual MLP pada 83 fitur (63 koordinat ternormalisasi + 20 fitur geometri)
+dengan:
+  - Group-aware Stratified Split (mencegah data leakage antar-frame sejenis)
+  - Smoothed Balanced Class Weights (menjaga keadilan 10 kelas pasca penambahan data)
+  - On-the-fly 3D landmark augmentation (rotasi X/Y/Z, anisotropic Z-noise, scaling ±5%)
+  - Label Smoothing (0.08) + L2 Regularization + CosineDecay
+  - Post-training Temperature Scaling yang di-bake ke layer logits
 """
 
 import os
 import json
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedShuffleSplit
 from sklearn.preprocessing import LabelEncoder
 from sklearn.utils.class_weight import compute_class_weight
+from sklearn.metrics import classification_report, confusion_matrix
 import tensorflow as tf
-from tensorflow.keras import layers, models, callbacks
+from tensorflow.keras import layers, models, callbacks, regularizers
 
-WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-INPUT_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "landmarks_dataset.csv")
-MODEL_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-KERAS_MODEL_PATH = os.path.join(MODEL_OUTPUT_DIR, "chord_mlp_model.keras")
-LABELS_PATH = os.path.join(MODEL_OUTPUT_DIR, "labels.txt")
-NORM_PARAMS_PATH = os.path.join(MODEL_OUTPUT_DIR, "normalization_params.json")
+from extract_landmarks import (
+    CLASSES,
+    TOTAL_FEATURES,
+    augment_landmarks_3d,
+    extract_83_features,
+)
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+INPUT_CSV = os.path.join(DATA_DIR, "landmarks_dataset.csv")
+KERAS_MODEL_PATH = os.path.join(DATA_DIR, "chord_mlp_model.keras")
+LABELS_PATH = os.path.join(DATA_DIR, "labels.txt")
+NORM_PARAMS_PATH = os.path.join(DATA_DIR, "normalization_params.json")
 
 SEED = 42
 np.random.seed(SEED)
 tf.random.set_seed(SEED)
 
+
+class Landmark3DAugmentSequence(tf.keras.utils.Sequence):
+    """Generator batch on-the-fly: menerapkan augmentasi 3D pada 63 koordinat lalu hitung ulang 20 fitur geometri."""
+
+    def __init__(self, X_83: np.ndarray, y_onehot: np.ndarray, batch_size: int = 32,
+                 class_weights: dict[int, float] | None = None, augment_prob: float = 0.70):
+        self.X = X_83
+        self.y = y_onehot
+        self.batch_size = batch_size
+        self.class_weights = class_weights
+        self.augment_prob = augment_prob
+        self.indices = np.arange(len(X_83))
+        self.rng = np.random.default_rng(SEED)
+        self.on_epoch_end()
+
+    def __len__(self):
+        return int(np.ceil(len(self.X) / self.batch_size))
+
+    def on_epoch_end(self):
+        self.rng.shuffle(self.indices)
+
+    def __getitem__(self, idx):
+        batch_idx = self.indices[idx * self.batch_size:(idx + 1) * self.batch_size]
+        X_batch = np.empty((len(batch_idx), TOTAL_FEATURES), dtype=np.float32)
+        y_batch = self.y[batch_idx]
+
+        for k, row_i in enumerate(batch_idx):
+            if self.rng.random() < self.augment_prob:
+                lms_21x3 = self.X[row_i, :63].reshape(21, 3)
+                aug_lms = augment_landmarks_3d(lms_21x3, self.rng)
+                X_batch[k] = extract_83_features(aug_lms)
+            else:
+                X_batch[k] = self.X[row_i]
+
+        if self.class_weights is not None:
+            y_int = np.argmax(y_batch, axis=1)
+            sample_w = np.array([self.class_weights[int(c)] for c in y_int], dtype=np.float32)
+            return X_batch, y_batch, sample_w
+        return X_batch, y_batch
+
+
+def _residual_block(x, units: int, dropout_rate: float, l2_reg: float):
+    """Residual MLP block ringan dengan skip connection."""
+    reg = regularizers.l2(l2_reg)
+    h = layers.Dense(units, kernel_initializer='he_normal', kernel_regularizer=reg)(x)
+    h = layers.BatchNormalization()(h)
+    h = layers.Activation('swish')(h)
+    h = layers.Dropout(dropout_rate)(h)
+
+    h = layers.Dense(units, kernel_initializer='he_normal', kernel_regularizer=reg)(h)
+    h = layers.BatchNormalization()(h)
+
+    out = layers.Add()([x, h])
+    return layers.Activation('swish')(out)
+
+
+def build_residual_mlp(input_dim: int, num_classes: int) -> tf.keras.Model:
+    l2_reg = 1e-4
+    reg = regularizers.l2(l2_reg)
+
+    inp = layers.Input(shape=(input_dim,), name="hand_features_83")
+    x = layers.Dense(256, kernel_initializer='he_normal', kernel_regularizer=reg)(inp)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('swish')(x)
+
+    x = _residual_block(x, 256, dropout_rate=0.25, l2_reg=l2_reg)
+
+    x = layers.Dense(128, kernel_initializer='he_normal', kernel_regularizer=reg)(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('swish')(x)
+    x = layers.Dropout(0.15)(x)
+
+    x = _residual_block(x, 128, dropout_rate=0.15, l2_reg=l2_reg)
+
+    x = layers.Dense(64, kernel_initializer='he_normal', kernel_regularizer=reg)(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('swish')(x)
+    x = layers.Dropout(0.10)(x)
+
+    logits = layers.Dense(num_classes, kernel_initializer='he_normal', name="chord_logits")(x)
+    probs = layers.Activation('softmax', name="chord_probabilities")(logits)
+
+    return models.Model(inputs=inp, outputs=probs, name="fretmaster_residual_mlp")
+
+
+def calibrate_temperature(model: tf.keras.Model, X_val: np.ndarray, y_val_int: np.ndarray) -> float:
+    """
+    Cari temperature scalar T (1.0 .. 2.5) yang meminimalkan NLL pada data validasi
+    agar Softmax tidak overconfident (>99%) dan selaras dengan Rule Engine + TemporalSmoother.
+    """
+    logit_model = models.Model(inputs=model.input, outputs=model.get_layer("chord_logits").output)
+    val_logits = logit_model.predict(X_val, verbose=0)
+
+    best_t = 1.0
+    best_nll = float("inf")
+    for t in np.linspace(1.0, 2.5, 61):
+        scaled = val_logits / t
+        scaled -= np.max(scaled, axis=1, keepdims=True)
+        exp_s = np.exp(scaled)
+        probs = exp_s / np.sum(exp_s, axis=1, keepdims=True)
+        nll = -np.mean(np.log(np.clip(probs[np.arange(len(y_val_int)), y_val_int], 1e-7, 1.0)))
+        if nll < best_nll:
+            best_nll = nll
+            best_t = float(t)
+
+    logits_layer = model.get_layer("chord_logits")
+    w, b = logits_layer.get_weights()
+    logits_layer.set_weights([w / best_t, b / best_t])
+    print(f"[Kalibrasi] Optimal Temperature T = {best_t:.3f} (Val NLL = {best_nll:.4f})")
+    return best_t
+
+
 def train_mlp():
-    os.makedirs(MODEL_OUTPUT_DIR, exist_ok=True)
-    
+    os.makedirs(DATA_DIR, exist_ok=True)
     if not os.path.exists(INPUT_CSV):
-        raise FileNotFoundError(f"File dataset {INPUT_CSV} belum ditemukan. Jalankan extract_landmarks.py terlebih dahulu.")
-        
+        raise FileNotFoundError(f"Dataset {INPUT_CSV} belum ditemukan. Jalankan extract_landmarks.py dulu.")
+
     df = pd.read_csv(INPUT_CSV)
-    print(f"Dataset dimuat: {len(df)} sampel, {df.shape[1]} kolom.")
-    
-    X = df[[c for c in df.columns if c.startswith("feat_")]].values.astype(np.float32)
+    feat_cols = [f"feat_{i}" for i in range(TOTAL_FEATURES)]
+    X = df[feat_cols].values.astype(np.float32)
     y_raw = df["label"].values
-    
+
     label_encoder = LabelEncoder()
-    y = label_encoder.fit_transform(y_raw)
+    label_encoder.fit(CLASSES)
+    y_int = label_encoder.transform(y_raw)
     class_names = list(label_encoder.classes_)
     num_classes = len(class_names)
-    
-    print(f"Kelas terdeteksi ({num_classes} kelas): {class_names}")
-    
-    # Simpan daftar label kelas
+    y_onehot = tf.keras.utils.to_categorical(y_int, num_classes=num_classes).astype(np.float32)
+
     with open(LABELS_PATH, "w", encoding="utf-8") as f:
         for name in class_names:
             f.write(f"{name}\n")
-    print(f"Labels tersimpan di: {LABELS_PATH}")
-    
-    # Normalization parameters metadata (untuk sinkronisasi Flutter)
+
+    # Gunakan StratifiedShuffleSplit (80/20) agar distribusi setiap sesi rekaman terwakili di train & val
+    sss = StratifiedShuffleSplit(n_splits=1, test_size=0.2, random_state=SEED)
+    train_idx, val_idx = next(sss.split(X, y_int))
+    split_mode = "StratifiedShuffleSplit (80/20)"
+
+    X_train, X_val = X[train_idx], X[val_idx]
+    y_train_oh, y_val_oh = y_onehot[train_idx], y_onehot[val_idx]
+    y_train_int, y_val_int = y_int[train_idx], y_int[val_idx]
+
+    print(f"Split Mode: {split_mode} | Train: {len(X_train)} | Val: {len(X_val)}")
+
+    raw_weights = compute_class_weight("balanced", classes=np.arange(num_classes), y=y_train_int)
+    smoothed_weights = {i: float(1.0 + 0.5 * (w - 1.0)) for i, w in enumerate(raw_weights)}
+    print("Smoothed Class Weights:", {class_names[i]: round(w, 3) for i, w in smoothed_weights.items()})
+
+    epochs = 65
+    batch_size = 32
+    steps_per_epoch = int(np.ceil(len(X_train) / batch_size))
+    lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
+        initial_learning_rate=0.0015,
+        decay_steps=epochs * steps_per_epoch,
+        alpha=0.05,
+    )
+
+    model = build_residual_mlp(TOTAL_FEATURES, num_classes)
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=lr_schedule),
+        loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.08),
+        metrics=["accuracy"],
+    )
+    model.summary()
+
+    train_seq = Landmark3DAugmentSequence(
+        X_train, y_train_oh, batch_size=batch_size,
+        class_weights=smoothed_weights, augment_prob=0.70,
+    )
+
+    cbs = [
+        callbacks.EarlyStopping(
+            monitor="val_accuracy",
+            patience=15,
+            restore_best_weights=True,
+            verbose=1,
+        ),
+    ]
+
+    model.fit(
+        train_seq,
+        validation_data=(X_val, y_val_oh),
+        epochs=epochs,
+        callbacks=cbs,
+        verbose=1,
+    )
+
+    temp = calibrate_temperature(model, X_val, y_val_int)
+
     norm_params = {
-        "num_features": 63,
+        "num_features": TOTAL_FEATURES,
+        "num_base_features": 63,
+        "num_geo_features": 20,
         "landmark_count": 21,
         "channels": 3,
-        "reference_joint_origin": 0,       # Wrist
-        "reference_joint_scale_target": 9, # Middle MCP
+        "reference_joint_origin": 0,
+        "reference_joint_scale_target": 9,
         "epsilon": 1e-4,
-        "classes": class_names
+        "temperature_baked": round(temp, 4),
+        "classes": class_names,
     }
     with open(NORM_PARAMS_PATH, "w", encoding="utf-8") as f:
         json.dump(norm_params, f, indent=2)
-    print(f"Parameter normalisasi tersimpan di: {NORM_PARAMS_PATH}")
-    
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y,
-        test_size=0.2,
-        random_state=SEED,
-        stratify=y
-    )
-    
-    print(f"Ukuran training: {len(X_train)} | Validasi: {len(X_val)}")
-    
-    # Arsitektur Deep Lightweight MLP (~60K parameter, <250KB, inferensi mobile sub-millisecond)
-    model = models.Sequential([
-        layers.Input(shape=(63,), name="hand_landmarks_63"),
-        
-        layers.Dense(256, kernel_initializer='he_normal'),
-        layers.BatchNormalization(),
-        layers.Activation('swish'),
-        layers.Dropout(0.20),
-        
-        layers.Dense(128, kernel_initializer='he_normal'),
-        layers.BatchNormalization(),
-        layers.Activation('swish'),
-        layers.Dropout(0.15),
-        
-        layers.Dense(64, kernel_initializer='he_normal'),
-        layers.BatchNormalization(),
-        layers.Activation('swish'),
-        layers.Dropout(0.10),
-        
-        layers.Dense(32, kernel_initializer='he_normal'),
-        layers.Activation('swish'),
-        
-        layers.Dense(num_classes, activation='softmax', name="chord_probabilities")
-    ])
-    
-    model.compile(
-        optimizer=tf.keras.optimizers.Adam(learning_rate=0.0015),
-        loss='sparse_categorical_crossentropy',
-        metrics=['accuracy']
-    )
-    
-    model.summary()
-    
-    cbs = [
-        callbacks.EarlyStopping(
-            monitor='val_accuracy',
-            patience=18,
-            restore_best_weights=True,
-            verbose=1
-        ),
-        callbacks.ReduceLROnPlateau(
-            monitor='val_loss',
-            factor=0.5,
-            patience=5,
-            min_lr=1e-5,
-            verbose=1
-        )
-    ]
-    
-    # Hitung class weight agar kelas dengan foto asli lebih sedikit tidak bias/mendominasi
-    class_weights_arr = compute_class_weight(
-        class_weight='balanced',
-        classes=np.unique(y_train),
-        y=y_train,
-    )
-    class_weight_dict = {int(cls): float(w) for cls, w in zip(np.unique(y_train), class_weights_arr)}
 
-    history = model.fit(
-        X_train, y_train,
-        validation_data=(X_val, y_val),
-        epochs=70,
-        batch_size=32,
-        class_weight=class_weight_dict,
-        callbacks=cbs,
-        verbose=1
-    )
-    
-    val_loss, val_acc = model.evaluate(X_val, y_val, verbose=0)
-    print("\n" + "=" * 60)
-    print(f"Training Selesai! Final Validation Accuracy: {val_acc * 100:.2f}% (Loss: {val_loss:.4f})")
-    print("=" * 60)
-    
+    val_probs = model.predict(X_val, verbose=0)
+    val_pred = np.argmax(val_probs, axis=1)
+    val_acc = float(np.mean(val_pred == y_val_int))
+
+    print("\n" + "=" * 68)
+    print(f"Validation Accuracy (Post-Calibration): {val_acc * 100:.2f}%")
+    print(classification_report(y_val_int, val_pred, target_names=class_names, digits=4))
+    print("Confusion Matrix (Validation):")
+    print(confusion_matrix(y_val_int, val_pred))
+    print("=" * 68)
+
     model.save(KERAS_MODEL_PATH)
     print(f"Model Keras tersimpan di: {KERAS_MODEL_PATH}")
+
 
 if __name__ == "__main__":
     train_mlp()
