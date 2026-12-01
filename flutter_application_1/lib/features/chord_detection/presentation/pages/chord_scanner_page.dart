@@ -1,12 +1,16 @@
 import 'dart:math' as math;
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../domain/entities/chord_guide.dart';
 import '../../domain/entities/fretboard_context.dart';
+import '../../domain/entities/hand_joint.dart';
 import '../../domain/services/confusion_matrix_evaluator.dart';
+import '../../domain/services/landmark_dataset_recorder.dart';
 import '../bloc/chord_detection_bloc.dart';
 import '../bloc/chord_detection_event.dart';
 import '../bloc/chord_detection_state.dart';
@@ -14,6 +18,7 @@ import '../widgets/camera_framing_guide.dart';
 import '../widgets/evaluation_matrix_panel.dart';
 import '../widgets/finger_guide_overlay.dart';
 import '../widgets/friendly_position_hints.dart';
+import '../widgets/hand_landmark_overlay.dart';
 
 class ChordScannerPage extends StatefulWidget {
   final ChordGuide? initialTargetChord;
@@ -31,8 +36,16 @@ class _ChordScannerPageState extends State<ChordScannerPage>
   int _cameraIndex = 0;
   bool _cameraInitialized = false;
   bool _isTorchOn = false;
+  bool _showHandSkeleton = true;
   bool _showAnchorControls = false;
   bool _showEvaluationControls = false;
+  bool _showDatasetRecorder = false;
+  bool _isRecordingDataset = false;
+  int _datasetRecordedCount = 0;
+  static const int _datasetRecordTarget = 40;
+  String _datasetLabel = 'Am';
+  int _lastDatasetFrameNumber = -1;
+  final LandmarkDatasetRecorder _datasetRecorder = LandmarkDatasetRecorder();
   bool _isAutoRecording = false;
   int _autoRecordedCount = 0;
   static const int _autoRecordTarget = 20;
@@ -217,17 +230,54 @@ class _ChordScannerPageState extends State<ChordScannerPage>
     });
   }
 
+  void _toggleDatasetRecording() {
+    if (_isRecordingDataset) {
+      setState(() {
+        _isRecordingDataset = false;
+        _datasetRecordedCount = 0;
+      });
+      return;
+    }
+    setState(() {
+      _isRecordingDataset = true;
+      _datasetRecordedCount = 0;
+      _lastDatasetFrameNumber = -1;
+    });
+  }
+
+  Future<void> _exportRecordedDatasetCsv() async {
+    final csv = _datasetRecorder.toCsv();
+    await Clipboard.setData(ClipboardData(text: csv));
+    final savedPath = await _datasetRecorder.saveToLocalCsv();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('CSV disalin ke clipboard & disimpan: $savedPath'),
+        backgroundColor: AppColors.success,
+        duration: const Duration(seconds: 4),
+      ),
+    );
+  }
+
   void _recordSingleSample(ChordDetectionReady? readyState) {
     final result = readyState?.latestResult;
     if (result == null) return;
-    setState(() {
-      _evaluator.recordSample(
-        actualChord: _activeGroundTruth,
-        rawPredictedChord: result.chordName,
-        isChordDetected: result.isChord,
-        inferenceTimeMs: result.inferenceTimeMs,
+    final recorded = _evaluator.recordSample(
+      actualChord: _activeGroundTruth,
+      rawPredictedChord: result.chordName,
+      isChordDetected: result.isChord,
+      inferenceTimeMs: result.inferenceTimeMs,
+    );
+    if (!recorded) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Belum ada chord terdeteksi pada frame ini — tidak dicatat.'),
+          duration: Duration(seconds: 1),
+        ),
       );
-    });
+      return;
+    }
+    setState(() {});
   }
 
   @override
@@ -246,18 +296,46 @@ class _ChordScannerPageState extends State<ChordScannerPage>
               );
               return;
             }
+            if (_isRecordingDataset &&
+                state is ChordDetectionReady &&
+                state.latestResult != null &&
+                state.totalFramesProcessed != _lastDatasetFrameNumber) {
+              _lastDatasetFrameNumber = state.totalFramesProcessed;
+              final vec = state.latestResult!.featureVector;
+              if (vec.length == 78) {
+                _datasetRecorder.addSample(vec, _datasetLabel);
+                final next = _datasetRecordedCount + 1;
+                if (next >= _datasetRecordTarget) {
+                  setState(() {
+                    _isRecordingDataset = false;
+                    _datasetRecordedCount = 0;
+                  });
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        '$_datasetRecordTarget frame fitur $_datasetLabel tersimpan (${_datasetRecorder.totalRecorded} total)!',
+                      ),
+                      backgroundColor: AppColors.success,
+                    ),
+                  );
+                } else {
+                  setState(() => _datasetRecordedCount = next);
+                }
+              }
+            }
             if (_isAutoRecording &&
                 state is ChordDetectionReady &&
                 state.latestResult != null &&
                 state.totalFramesProcessed != _lastRecordedFrameNumber) {
               _lastRecordedFrameNumber = state.totalFramesProcessed;
               final result = state.latestResult!;
-              _evaluator.recordSample(
+              final recorded = _evaluator.recordSample(
                 actualChord: _activeGroundTruth,
                 rawPredictedChord: result.chordName,
                 isChordDetected: result.isChord,
                 inferenceTimeMs: result.inferenceTimeMs,
               );
+              if (!recorded) return;
               final nextCount = _autoRecordedCount + 1;
               if (nextCount >= _autoRecordTarget) {
                 setState(() {
@@ -354,6 +432,16 @@ class _ChordScannerPageState extends State<ChordScannerPage>
                   ),
                 ),
 
+                // 2b. Visualisasi Kerangka 21 Titik MediaPipe Hands Real-Time
+                if (_showHandSkeleton && latestResult != null)
+                  Positioned.fill(
+                    child: HandLandmarkOverlay(
+                      landmarks: latestResult.landmarks.whereType<HandJoint>().toList(),
+                      mirrorHorizontal: _cameras.isNotEmpty &&
+                          _cameras[_cameraIndex].lensDirection == CameraLensDirection.front,
+                    ),
+                  ),
+
                 // 3. Finger Guide Overlay (Jika ada target chord yang dipilih)
                 if (targetChord != null)
                   Positioned.fill(
@@ -421,11 +509,34 @@ class _ChordScannerPageState extends State<ChordScannerPage>
                       ),
                       const SizedBox(width: 8),
                       _CircleIconButton(
+                        icon: Icons.back_hand_outlined,
+                        iconColor: _showHandSkeleton ? AppColors.primary : AppColors.textPrimary,
+                        onTap: () => setState(() => _showHandSkeleton = !_showHandSkeleton),
+                      ),
+                      if (kDebugMode) ...[
+                        const SizedBox(width: 8),
+                        _CircleIconButton(
+                          icon: Icons.dataset_outlined,
+                          iconColor: _showDatasetRecorder ? const Color(0xFF00E5FF) : AppColors.textPrimary,
+                          onTap: () => setState(() {
+                            _showDatasetRecorder = !_showDatasetRecorder;
+                            if (_showDatasetRecorder) {
+                              _showAnchorControls = false;
+                              _showEvaluationControls = false;
+                            }
+                          }),
+                        ),
+                      ],
+                      const SizedBox(width: 8),
+                      _CircleIconButton(
                         icon: Icons.analytics_outlined,
                         iconColor: _showEvaluationControls ? AppColors.primary : AppColors.textPrimary,
                         onTap: () => setState(() {
                           _showEvaluationControls = !_showEvaluationControls;
-                          if (_showEvaluationControls) _showAnchorControls = false;
+                          if (_showEvaluationControls) {
+                            _showAnchorControls = false;
+                            _showDatasetRecorder = false;
+                          }
                         }),
                       ),
                       const SizedBox(width: 8),
@@ -434,7 +545,10 @@ class _ChordScannerPageState extends State<ChordScannerPage>
                         iconColor: _showAnchorControls ? AppColors.primary : AppColors.textPrimary,
                         onTap: () => setState(() {
                           _showAnchorControls = !_showAnchorControls;
-                          if (_showAnchorControls) _showEvaluationControls = false;
+                          if (_showAnchorControls) {
+                            _showEvaluationControls = false;
+                            _showDatasetRecorder = false;
+                          }
                         }),
                       ),
                       const SizedBox(width: 8),
@@ -483,7 +597,20 @@ class _ChordScannerPageState extends State<ChordScannerPage>
                           },
                           onClose: () => setState(() => _showAnchorControls = false),
                         )
-                      : _showEvaluationControls
+                      : _showDatasetRecorder && kDebugMode
+                          ? RecordDatasetPanel(
+                              recorder: _datasetRecorder,
+                              selectedLabel: _datasetLabel,
+                              isRecording: _isRecordingDataset,
+                              recordedCount: _datasetRecordedCount,
+                              targetFrames: _datasetRecordTarget,
+                              onLabelChanged: (lbl) => setState(() => _datasetLabel = lbl),
+                              onToggleRecord: _toggleDatasetRecording,
+                              onExportCsv: _exportRecordedDatasetCsv,
+                              onClear: () => setState(() => _datasetRecorder.clear()),
+                              onClose: () => setState(() => _showDatasetRecorder = false),
+                            )
+                          : _showEvaluationControls
                           ? EvaluationControlPanel(
                               evaluator: _evaluator,
                               activeGroundTruth: _activeGroundTruth,

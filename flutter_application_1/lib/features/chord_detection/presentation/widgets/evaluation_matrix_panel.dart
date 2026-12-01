@@ -4,6 +4,7 @@ import '../../../../core/constants/app_constants.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../domain/entities/chord_guide.dart';
 import '../../domain/services/confusion_matrix_evaluator.dart';
+import '../../domain/services/landmark_dataset_recorder.dart';
 
 /// Katalog bawaan 10 Chord Dasar untuk pemilihan Ground Truth langsung di Scanner.
 class BuiltInChordGuides {
@@ -529,7 +530,7 @@ class ConfusionMatrixReportSheet extends StatelessWidget {
                           ...report.predictedLabels.map(
                             (p) => DataColumn(
                               label: Text(
-                                p == ConfusionMatrixEvaluator.unknownLabel ? '?' : p,
+                                p,
                                 style: const TextStyle(
                                     fontSize: 11,
                                     fontWeight: FontWeight.w800,
@@ -695,6 +696,156 @@ class _KpiCard extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Panel Debug (kDebugMode) untuk merekam vektor 78-fitur langsung dari kamera HP ke CSV.
+class RecordDatasetPanel extends StatelessWidget {
+  final LandmarkDatasetRecorder recorder;
+  final String selectedLabel;
+  final bool isRecording;
+  final int recordedCount;
+  final int targetFrames;
+  final ValueChanged<String> onLabelChanged;
+  final VoidCallback onToggleRecord;
+  final VoidCallback onExportCsv;
+  final VoidCallback onClear;
+  final VoidCallback onClose;
+
+  const RecordDatasetPanel({
+    super.key,
+    required this.recorder,
+    required this.selectedLabel,
+    required this.isRecording,
+    required this.recordedCount,
+    required this.targetFrames,
+    required this.onLabelChanged,
+    required this.onToggleRecord,
+    required this.onExportCsv,
+    required this.onClear,
+    required this.onClose,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surface.withValues(alpha: 0.96),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFF00E5FF).withValues(alpha: 0.7), width: 1.5),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.dataset_outlined, color: Color(0xFF00E5FF), size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Record Landmark Dataset (${recorder.totalRecorded} baris)',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+              IconButton(
+                onPressed: isRecording ? null : onClear,
+                constraints: const BoxConstraints(),
+                padding: const EdgeInsets.only(right: 8),
+                icon: const Icon(Icons.delete_outline_rounded, color: AppColors.error, size: 18),
+              ),
+              GestureDetector(
+                onTap: onClose,
+                child: const Icon(Icons.close_rounded, color: AppColors.textSecondary, size: 20),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: AppColors.surfaceBorder),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    value: selectedLabel,
+                    dropdownColor: AppColors.surface,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.primary,
+                    ),
+                    items: AppConstants.supportedChords.map((c) {
+                      final n = recorder.countForLabel(c);
+                      return DropdownMenuItem(
+                        value: c,
+                        child: Text(n > 0 ? '$c ($n)' : c),
+                      );
+                    }).toList(),
+                    onChanged: isRecording
+                        ? null
+                        : (val) {
+                            if (val != null) onLabelChanged(val);
+                          },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 3,
+                child: ElevatedButton.icon(
+                  onPressed: onToggleRecord,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: isRecording ? AppColors.error : const Color(0xFF00E5FF),
+                    foregroundColor: isRecording ? Colors.white : Colors.black,
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  icon: Icon(
+                    isRecording ? Icons.stop_rounded : Icons.fiber_manual_record_rounded,
+                    size: 16,
+                  ),
+                  label: Text(
+                    isRecording
+                        ? 'Merekam $recordedCount/$targetFrames'
+                        : 'Rekam $targetFrames Frame',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 2,
+                child: OutlinedButton.icon(
+                  onPressed: recorder.totalRecorded == 0 ? null : onExportCsv,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.primary,
+                    side: const BorderSide(color: AppColors.primary),
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  icon: const Icon(Icons.share_rounded, size: 15),
+                  label: const Text(
+                    'CSV',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

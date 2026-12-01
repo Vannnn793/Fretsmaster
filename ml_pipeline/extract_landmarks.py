@@ -1,11 +1,12 @@
 """
 FretMaster ML Pipeline: Step 1 - Real-World Hand Landmark Extraction & Feature Engineering
 Mengekstrak 21 titik landmarks 3D sendi tangan nyata dari folder `flutter_application_1/dataset/`
-menggunakan MediaPipe Hand Landmarker (`hand_landmark.tflite`), lalu menyusun:
-  - 63 fitur koordinat ternormalisasi (Wrist origin + Middle MCP scale)
-  - 20 fitur geometri eksplisit (5 sudut tekukan sendi, 6 jarak antar-ujung jari 2D,
-    4 jarak ujung jari ke wrist 2D, 5 offset relatif X/Y antar-ujung jari)
-Total: 83 fitur deterministik yang 100% sinkron dengan Flutter (tflite_mlp_vision_data_source.dart).
+menggunakan MediaPipe Hand Landmarker (`hand_landmark.tflite`), lalu menyusun 78 fitur:
+  - 63 fitur koordinat ternormalisasi (Wrist 0 origin + Rigid Palm Scale: rata-rata ||p'_5||, ||p'_9||, ||p'_13||, ||p'_17||)
+  - 5 fitur Curl Ratio (tingkat tekukan 5 jari: jempol, telunjuk, tengah, manis, kelingking)
+  - 5 fitur jarak Euclidean 3D antar-ujung jari: (8,12), (12,16), (16,20), (8,20), (4,8)
+  - 5 fitur jarak Euclidean 3D ujung jari ke Wrist (0): (0,4), (0,8), (0,12), (0,16), (0,20)
+Total: 78 fitur deterministik yang 100% identik dengan Dart (LandmarkFeatureExtractor).
 """
 
 import os
@@ -37,20 +38,28 @@ FOLDER_MAP = {
 }
 
 NUM_BASE_FEATURES = 63
-NUM_GEO_FEATURES = 20
-TOTAL_FEATURES = NUM_BASE_FEATURES + NUM_GEO_FEATURES  # 83
+NUM_GEO_FEATURES = 15
+TOTAL_FEATURES = NUM_BASE_FEATURES + NUM_GEO_FEATURES  # 78
 
 
 def spatial_normalize_21x3(landmarks_21x3: np.ndarray) -> np.ndarray:
     """
-    SPATIAL NORMALIZATION (100% IDENTIK DENGAN DART DI FLUTTER):
+    NORMALISASI SPASIAL RIGID (100% IDENTIK DENGAN DART DI FLUTTER):
     1. Translation Invariance: Geser wrist (index 0) ke (0, 0, 0).
-    2. Scale Invariance: Bagi dengan jarak Euclidean wrist (0) ke middle MCP (9).
+    2. Rigid Palm Scale Invariance: Bagi dengan rata-rata jarak Euclidean dari wrist (0)
+       ke keempat pangkal jari kaku (MCP: 5, 9, 13, 17), agar tahan terhadap tekukan pergelangan.
     """
     wrist = landmarks_21x3[0].copy()
-    translated = landmarks_21x3 - wrist
+    translated = (landmarks_21x3 - wrist).astype(np.float32)
 
-    scale = float(np.linalg.norm(translated[9]))
+    palm_scale = float(
+        np.linalg.norm(translated[5])
+        + np.linalg.norm(translated[9])
+        + np.linalg.norm(translated[13])
+        + np.linalg.norm(translated[17])
+    ) / 4.0
+
+    scale = palm_scale
     if scale < 1e-4:
         scale = float(np.max(np.linalg.norm(translated, axis=1)))
     if scale < 1e-4:
@@ -59,88 +68,73 @@ def spatial_normalize_21x3(landmarks_21x3: np.ndarray) -> np.ndarray:
     return (translated / scale).astype(np.float32)
 
 
-def _cosine_angle(a: np.ndarray, b: np.ndarray) -> float:
-    """Cosinus sudut antara vektor a dan b pada rentang [-1.0, 1.0]."""
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
-    if na < 1e-6 or nb < 1e-6:
-        return 1.0
-    val = float(np.dot(a, b) / (na * nb))
-    return float(np.clip(val, -1.0, 1.0))
+def _dist_3d(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.linalg.norm(a - b))
 
 
-def _dist_2d(p1: np.ndarray, p2: np.ndarray) -> float:
-    """Jarak Euclidean 2D (X, Y) — kebal terhadap noise kedalaman sumbu-Z MediaPipe."""
-    dx = float(p1[0] - p2[0])
-    dy = float(p1[1] - p2[1])
-    return float(np.sqrt(dx * dx + dy * dy))
+def _curl_ratio(norm_21x3: np.ndarray, mcp: int, pip: int, dip: int, tip: int) -> float:
+    """Rasio tekukan jari: ||TIP - MCP|| / (||PIP - MCP|| + ||DIP - PIP|| + ||TIP - DIP|| + 1e-6)."""
+    direct = _dist_3d(norm_21x3[tip], norm_21x3[mcp])
+    path = (
+        _dist_3d(norm_21x3[pip], norm_21x3[mcp])
+        + _dist_3d(norm_21x3[dip], norm_21x3[pip])
+        + _dist_3d(norm_21x3[tip], norm_21x3[dip])
+    )
+    return float(direct / (path + 1e-6))
 
 
 def compute_geometric_features(norm_21x3: np.ndarray) -> np.ndarray:
     """
-    Ekstraksi 20 fitur geometri deterministik (100% identik dengan Dart):
-      - 5 joint flexion cosines: jempol(1->2,2->4), telunjuk(5->6,6->8),
-        tengah(9->10,10->12), manis(13->14,14->16), kelingking(17->18,18->20)
-      - 6 jarak Euclidean 2D antar-ujung jari: (8,12), (12,16), (16,20), (8,16), (12,20), (8,20)
-      - 4 jarak Euclidean 2D ujung jari ke wrist (0): 8, 12, 16, 20
-      - 5 offset relatif 2D (dx, dy): dx(8-12), dy(8-12), dx(12-16), dy(12-16), dy(8-16)
+    15 fitur geometri eksplisit (100% identik dengan Dart):
+      - 5 Curl Ratio: jempol(1-4), telunjuk(5-8), tengah(9-12), manis(13-16), kelingking(17-20)
+      - 5 Jarak antar-ujung jari: (8,12), (12,16), (16,20), (8,20), (4,8)
+      - 5 Jarak ujung jari ke Wrist (0): (0,4), (0,8), (0,12), (0,16), (0,20)
     """
-    cos_thumb = _cosine_angle(norm_21x3[2] - norm_21x3[1], norm_21x3[4] - norm_21x3[2])
-    cos_index = _cosine_angle(norm_21x3[6] - norm_21x3[5], norm_21x3[8] - norm_21x3[6])
-    cos_middle = _cosine_angle(norm_21x3[10] - norm_21x3[9], norm_21x3[12] - norm_21x3[10])
-    cos_ring = _cosine_angle(norm_21x3[14] - norm_21x3[13], norm_21x3[16] - norm_21x3[14])
-    cos_pinky = _cosine_angle(norm_21x3[18] - norm_21x3[17], norm_21x3[20] - norm_21x3[18])
+    curl_thumb = _curl_ratio(norm_21x3, 1, 2, 3, 4)
+    curl_index = _curl_ratio(norm_21x3, 5, 6, 7, 8)
+    curl_middle = _curl_ratio(norm_21x3, 9, 10, 11, 12)
+    curl_ring = _curl_ratio(norm_21x3, 13, 14, 15, 16)
+    curl_pinky = _curl_ratio(norm_21x3, 17, 18, 19, 20)
 
-    t8, t12, t16, t20 = norm_21x3[8], norm_21x3[12], norm_21x3[16], norm_21x3[20]
-    w0 = norm_21x3[0]
+    d_8_12 = _dist_3d(norm_21x3[8], norm_21x3[12])
+    d_12_16 = _dist_3d(norm_21x3[12], norm_21x3[16])
+    d_16_20 = _dist_3d(norm_21x3[16], norm_21x3[20])
+    d_8_20 = _dist_3d(norm_21x3[8], norm_21x3[20])
+    d_4_8 = _dist_3d(norm_21x3[4], norm_21x3[8])
 
-    d_idx_mid = _dist_2d(t8, t12)
-    d_mid_rng = _dist_2d(t12, t16)
-    d_rng_pnk = _dist_2d(t16, t20)
-    d_idx_rng = _dist_2d(t8, t16)
-    d_mid_pnk = _dist_2d(t12, t20)
-    d_idx_pnk = _dist_2d(t8, t20)
-
-    dw_idx = _dist_2d(t8, w0)
-    dw_mid = _dist_2d(t12, w0)
-    dw_rng = _dist_2d(t16, w0)
-    dw_pnk = _dist_2d(t20, w0)
-
-    dx_idx_mid = float(t8[0] - t12[0])
-    dy_idx_mid = float(t8[1] - t12[1])
-    dx_mid_rng = float(t12[0] - t16[0])
-    dy_mid_rng = float(t12[1] - t16[1])
-    dy_idx_rng = float(t8[1] - t16[1])
+    d_0_4 = _dist_3d(norm_21x3[0], norm_21x3[4])
+    d_0_8 = _dist_3d(norm_21x3[0], norm_21x3[8])
+    d_0_12 = _dist_3d(norm_21x3[0], norm_21x3[12])
+    d_0_16 = _dist_3d(norm_21x3[0], norm_21x3[16])
+    d_0_20 = _dist_3d(norm_21x3[0], norm_21x3[20])
 
     return np.array([
-        cos_thumb, cos_index, cos_middle, cos_ring, cos_pinky,
-        d_idx_mid, d_mid_rng, d_rng_pnk, d_idx_rng, d_mid_pnk, d_idx_pnk,
-        dw_idx, dw_mid, dw_rng, dw_pnk,
-        dx_idx_mid, dy_idx_mid, dx_mid_rng, dy_mid_rng, dy_idx_rng,
+        curl_thumb, curl_index, curl_middle, curl_ring, curl_pinky,
+        d_8_12, d_12_16, d_16_20, d_8_20, d_4_8,
+        d_0_4, d_0_8, d_0_12, d_0_16, d_0_20,
     ], dtype=np.float32)
 
 
-def extract_83_features(landmarks_21x3: np.ndarray) -> np.ndarray:
-    """Gabungkan 63 koordinat ternormalisasi + 20 fitur geometri menjadi vektor 83-dim."""
+def extract_78_features(landmarks_21x3: np.ndarray) -> np.ndarray:
+    """Gabungkan 63 koordinat ternormalisasi + 15 fitur geometri menjadi vektor 78-dim."""
     norm_21x3 = spatial_normalize_21x3(landmarks_21x3)
-    geo_20 = compute_geometric_features(norm_21x3)
-    return np.concatenate([norm_21x3.flatten(), geo_20]).astype(np.float32)
+    geo_15 = compute_geometric_features(norm_21x3)
+    return np.concatenate([norm_21x3.flatten(), geo_15]).astype(np.float32)
 
 
 def augment_landmarks_3d(landmarks_21x3: np.ndarray, rng: np.random.Generator | None = None) -> np.ndarray:
     """
-    Augmentasi 3D khusus vektor landmark (aman untuk on-the-fly training):
-      - 3D rotation jitter: X ±8°, Y ±8°, Z ±12°
-      - Anisotropic Gaussian noise: lebih besar di sumbu-Z (sigma_z=0.025 vs sigma_xy=0.008)
-      - Random scaling kecil ±5% (0.95 - 1.05)
-    CATATAN: Horizontal flip (mirror X) sengaja TIDAK dipakai agar selaras dengan FretboardAnchor.
+    Augmentasi 3D ringan pada vektor landmark (diterapkan sebelum menghitung fitur geometri):
+      - Rotation jitter ±8° di sumbu X, Y, Z
+      - Anisotropic Gaussian noise (lebih besar di sumbu-Z: sigma_z=0.025 vs sigma_xy=0.008)
+      - Random scaling ±5% (0.95 - 1.05)
     """
     if rng is None:
         rng = np.random.default_rng()
 
     theta_x = np.radians(rng.uniform(-8.0, 8.0))
     theta_y = np.radians(rng.uniform(-8.0, 8.0))
-    theta_z = np.radians(rng.uniform(-12.0, 12.0))
+    theta_z = np.radians(rng.uniform(-8.0, 8.0))
 
     cx, sx = np.cos(theta_x), np.sin(theta_x)
     Rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]], dtype=np.float32)
@@ -162,19 +156,11 @@ def augment_landmarks_3d(landmarks_21x3: np.ndarray, rng: np.random.Generator | 
     return ((landmarks_21x3 @ R.T) * scale + noise).astype(np.float32)
 
 
-def _derive_group_id(filepath: str, chord: str) -> str:
-    """Ekstrak prefix grup dari nama file (mencegah burst frames bocor antar train/val)."""
-    stem = os.path.splitext(os.path.basename(filepath))[0]
-    parts = stem.split('_')
-    prefix = '_'.join(parts[:2]) if len(parts) >= 2 else stem[:8]
-    return f"{chord}_{prefix}"
-
-
 def extract_real_dataset():
     os.makedirs(DATA_DIR, exist_ok=True)
 
     print("=" * 68)
-    print("FRETMASTER STEP 1: EKSTRAKSI 21 LANDMARK + 20 FITUR GEOMETRI (83 FITUR)")
+    print("FRETMASTER STEP 1: EKSTRAKSI 21 LANDMARK + 15 FITUR CURL/JARAK (78 FITUR)")
     print(f"Model Landmarker: {LANDMARK_MODEL_PATH}")
     print(f"Target Kelas    : {CLASSES}")
     print("=" * 68)
@@ -216,14 +202,13 @@ def extract_real_dataset():
             if presence >= 0.35:
                 raw_lms = interp.get_tensor(landmarks_idx)[0]
                 lms_21x3 = raw_lms.reshape(21, 3).copy() / 224.0
-                feat_83 = extract_83_features(lms_21x3)
-                group_id = _derive_group_id(fpath, chord)
-                records.append(feat_83.tolist() + [chord, group_id])
+                feat_78 = extract_78_features(lms_21x3)
+                records.append(feat_78.tolist() + [chord])
                 extracted_count += 1
 
         print(f"  -> Berhasil mengekstrak {extracted_count} sampel valid untuk chord {chord}")
 
-    columns = [f"feat_{i}" for i in range(TOTAL_FEATURES)] + ["label", "group_id"]
+    columns = [f"feat_{i}" for i in range(TOTAL_FEATURES)] + ["label"]
     df = pd.DataFrame(records, columns=columns)
     df = df.sample(frac=1.0, random_state=42).reset_index(drop=True)
     df.to_csv(OUTPUT_CSV, index=False)

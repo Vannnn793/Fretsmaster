@@ -1,11 +1,16 @@
 {
-  "num_features": 83,
+  "num_features": 78,
   "num_base_features": 63,
-  "num_geo_features": 20,
+  "num_geo_features": 15,
   "landmark_count": 21,
   "channels": 3,
   "reference_joint_origin": 0,
-  "reference_joint_scale_target": 9,
+  "rigid_palm_joints": [
+    5,
+    9,
+    13,
+    17
+  ],
   "epsilon": 0.0001,
   "temperature_baked": 1.0,
   "classes": [

@@ -20,6 +20,7 @@ class ChordDetectionResult extends Equatable {
   final double inferenceTimeMs;
   final DateTime timestamp;
   final FretboardDetectionContext? fretboardContext;
+  final List<double> featureVector;
 
   const ChordDetectionResult({
     required this.chordName,
@@ -32,6 +33,7 @@ class ChordDetectionResult extends Equatable {
     required this.inferenceTimeMs,
     required this.timestamp,
     this.fretboardContext,
+    this.featureVector = const [],
   });
 
   ChordDetectionResult copyWith({
@@ -45,6 +47,7 @@ class ChordDetectionResult extends Equatable {
     double? inferenceTimeMs,
     DateTime? timestamp,
     FretboardDetectionContext? fretboardContext,
+    List<double>? featureVector,
   }) {
     return ChordDetectionResult(
       chordName: chordName ?? this.chordName,
@@ -57,6 +60,7 @@ class ChordDetectionResult extends Equatable {
       inferenceTimeMs: inferenceTimeMs ?? this.inferenceTimeMs,
       timestamp: timestamp ?? this.timestamp,
       fretboardContext: fretboardContext ?? this.fretboardContext,
+      featureVector: featureVector ?? this.featureVector,
     );
   }
 

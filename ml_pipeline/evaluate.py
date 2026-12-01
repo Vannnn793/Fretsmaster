@@ -1,6 +1,6 @@
 """
-FretMaster ML Pipeline: Step 4 - Model Evaluation (83 Features)
-Evaluasi performa klasifikasi chord: Classification Report, Confusion Matrix, dan per-class accuracy.
+FretMaster ML Pipeline: Step 4 - Model Evaluation (78 Features)
+Evaluasi performa klasifikasi chord: Classification Report dan Confusion Matrix 10x10.
 """
 
 import os
@@ -49,10 +49,10 @@ def evaluate_model():
     y_pred = np.array(y_pred)
 
     print("\n" + "=" * 60)
-    print("HASIL EVALUASI TFLITE RESIDUAL MLP (83 FITUR)")
+    print("HASIL EVALUASI TFLITE RESIDUAL MLP (78 FITUR)")
     print("=" * 60)
     print(classification_report(y_true, y_pred, target_names=labels, digits=4))
-    print("Confusion Matrix:")
+    print("Confusion Matrix 10x10:")
     print(confusion_matrix(y_true, y_pred))
     print(f"\nOverall Top-1 Accuracy: {np.mean(y_true == y_pred) * 100:.2f}%")
     print("=" * 60)

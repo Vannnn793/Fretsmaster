@@ -295,7 +295,8 @@ class ChordGeometricRuleEngine {
       final pRule = ruleScores[chord] ?? 0.08;
       final pFret = fretboardScores != null ? (fretboardScores[chord] ?? 0.10) : 0.0;
 
-      final penalty = (pRule <= 0.10) ? 0.40 : 1.0;
+      // Penalti ringan jika kedua dukungan (rule & fretboard) sama-sama sangat rendah
+      final penalty = (pRule <= 0.10 && pFret < 0.25) ? 0.85 : 1.0;
 
       double val;
       if (fretboardScores != null && fretboardScores.isNotEmpty) {

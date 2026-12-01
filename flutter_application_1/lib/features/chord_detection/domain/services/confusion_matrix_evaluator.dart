@@ -76,8 +76,6 @@ class ConfusionMatrixReport {
 /// menghitung metrik Accuracy/Precision/Recall/F1, rata-rata latensi & FPS,
 /// serta mengekspor tabel siap salin (Markdown & CSV).
 class ConfusionMatrixEvaluator {
-  static const String unknownLabel = 'Ragu/NoHand';
-
   final List<String> classes;
   final List<EvaluationSample> _samples = [];
 
@@ -87,34 +85,27 @@ class ConfusionMatrixEvaluator {
   List<EvaluationSample> get samples => List.unmodifiable(_samples);
   int get totalSamples => _samples.length;
 
-  /// Normalisasi nama prediksi agar sesuai kolom matriks (10 chord + Ragu/NoHand).
-  String normalizePrediction(String rawPredicted, {required bool isChordDetected}) {
-    if (!isChordDetected || !classes.contains(rawPredicted)) {
-      return unknownLabel;
-    }
-    return rawPredicted;
-  }
-
-  /// Catat satu sampel pengujian.
-  void recordSample({
+  /// Catat satu sampel pengujian hanya jika sistem mendeteksi chord yang valid.
+  /// Mengembalikan `true` jika tercatat, `false` jika diabaikan (belum ada chord terdeteksi).
+  bool recordSample({
     required String actualChord,
     required String rawPredictedChord,
     required bool isChordDetected,
     required double inferenceTimeMs,
   }) {
-    if (!classes.contains(actualChord)) return;
-    final normalizedPred = normalizePrediction(
-      rawPredictedChord,
-      isChordDetected: isChordDetected,
-    );
+    if (!classes.contains(actualChord)) return false;
+    if (!isChordDetected || !classes.contains(rawPredictedChord)) {
+      return false;
+    }
     _samples.add(
       EvaluationSample(
         actualChord: actualChord,
-        predictedChord: normalizedPred,
+        predictedChord: rawPredictedChord,
         inferenceTimeMs: inferenceTimeMs,
         timestamp: DateTime.now(),
       ),
     );
+    return true;
   }
 
   /// Hitung jumlah sampel yang sudah direkam untuk chord tertentu.
@@ -128,9 +119,9 @@ class ConfusionMatrixEvaluator {
     _samples.removeWhere((s) => s.actualChord == chord);
   }
 
-  /// Bangun laporan Confusion Matrix dan metrik lengkap.
+  /// Bangun laporan Confusion Matrix 10x10 dan metrik lengkap.
   ConfusionMatrixReport buildReport() {
-    final predictedCols = [...classes, unknownLabel];
+    final predictedCols = List<String>.from(classes);
     final matrix = <String, Map<String, int>>{};
     for (final actual in classes) {
       matrix[actual] = {for (final pred in predictedCols) pred: 0};

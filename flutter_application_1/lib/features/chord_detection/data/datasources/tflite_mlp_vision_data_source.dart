@@ -11,6 +11,7 @@ import '../../domain/entities/fretboard_context.dart';
 import '../../domain/entities/hand_joint.dart';
 import '../../domain/services/chord_geometric_rule_engine.dart';
 import '../../domain/services/fretboard_analyzer.dart';
+import '../../domain/services/landmark_feature_extractor.dart';
 
 abstract class TfliteMlpVisionDataSource {
   Future<void> initialize();
@@ -41,6 +42,7 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
   FretboardAnchor _anchor = const FretboardAnchor();
   int _consecutiveNoHandFrames = 0;
   ChordDetectionResult? _lastValidResult;
+  List<HandJoint>? _smoothedJoints;
 
   @override
   FretboardAnchor get currentAnchor => _anchor;
@@ -118,11 +120,20 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
     int sensorOrientation,
     Stopwatch stopwatch,
   ) async {
-    // 1. Konversi frame kamera menjadi Float32 tensor [1, 224, 224, 3] dalam rentang [0.0, 1.0]
+    // 1. Hitung ROI crop di sekitar FretboardAnchor agar tangan mendapat resolusi 224x224 lebih tajam
+    final roiSize = (math.max(_anchor.width, _anchor.height) + 0.22).clamp(0.65, 1.0);
+    final roiLeft = (_anchor.centerX - roiSize / 2.0).clamp(0.0, 1.0 - roiSize);
+    final roiTop = (_anchor.centerY - roiSize / 2.0).clamp(0.0, 1.0 - roiSize);
+
+    // Konversi frame kamera ROI menjadi Float32 tensor [1, 224, 224, 3] dalam rentang [0.0, 1.0]
     final tensor = FrameConverter.yuv420ToFloat32Tensor(
       cameraImage,
       sensorOrientation,
       mode: PreprocessMode.normalized,
+      roiLeft: roiLeft,
+      roiTop: roiTop,
+      roiWidth: roiSize,
+      roiHeight: roiSize,
     );
 
     if (tensor == null) {
@@ -155,11 +166,11 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
 
     final double handPresence = presenceOutput[0][0];
 
-    // Toleransi hand presence dioptimalkan untuk tangan pada fret leher gitar (presence >= 0.20)
-    if (handPresence < 0.20) {
+    // Filter awal: abaikan inferensi MLP & TemporalSmoother jika hand presence < 0.75
+    if (handPresence < 0.75) {
       _consecutiveNoHandFrames++;
-      // Hysteresis / graceful persistence: jangan langsung drop jika hanya hilang 1-3 frame
-      if (_consecutiveNoHandFrames <= 3 && _lastValidResult != null && _lastValidResult!.isChord) {
+      // Hysteresis singkat max 2 frame bila tangan benar-benar baru berkedip, lalu reset EMA & smoother
+      if (_consecutiveNoHandFrames <= 2 && _lastValidResult != null && _lastValidResult!.isChord) {
         stopwatch.stop();
         return _lastValidResult!.copyWith(
           confidence: math.max(0.25, _lastValidResult!.confidence * 0.92),
@@ -171,117 +182,39 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
       _smoother.clear();
       _consecutiveNoHandFrames = 0;
       _lastValidResult = null;
+      _smoothedJoints = null;
       stopwatch.stop();
       return ChordDetectionResult.noHand(
-        hint: 'Arahkan tangan kiri & leher gitar ke dalam kotak panduan fret 1–5.',
+        hint: 'Pastikan tangan kiri terlihat jelas & terang di fret 1–5 (presence ${(handPresence * 100).toInt()}%).',
       );
     }
 
     _consecutiveNoHandFrames = 0;
 
-    // 2. Ekstraksi 21 koordinat sendi tangan nyata dari MediaPipe
+    // 2. Ekstraksi 21 koordinat sendi tangan nyata dari MediaPipe & petakan kembali dari ROI ke layar penuh
     final rawCoords = landmarksOutput[0];
-    final joints = <HandJoint>[];
+    final rawJoints = <HandJoint>[];
     for (int i = 0; i < 21; i++) {
       final px = rawCoords[i * 3];
       final py = rawCoords[i * 3 + 1];
       final pz = rawCoords[i * 3 + 2];
 
-      // Normalisasi koordinat tampilan layar ke rentang [0.0, 1.0]
-      final normX = (px / 224.0).clamp(0.0, 1.0);
-      final normY = (py / 224.0).clamp(0.0, 1.0);
-      final normZ = pz / 224.0;
+      final localX = (px / 224.0).clamp(0.0, 1.0);
+      final localY = (py / 224.0).clamp(0.0, 1.0);
 
-      joints.add(HandJoint(id: i, x: normX, y: normY, z: normZ));
+      // Petakan kembali ke koordinat layar [0.0, 1.0]
+      final normX = (roiLeft + localX * roiSize).clamp(0.0, 1.0);
+      final normY = (roiTop + localY * roiSize).clamp(0.0, 1.0);
+      final normZ = (pz / 224.0) * roiSize;
+
+      rawJoints.add(HandJoint(id: i, x: normX, y: normY, z: normZ));
     }
 
-    // 3. Normalisasi Spasial (Identik 100% dengan fungsi training Python di extract_landmarks.py):
-    //    a. Translation Invariance: Geser titik acuan pergelangan tangan (wrist / index 0) ke (0, 0, 0)
-    final wrist = joints[0];
-    final translated = List.generate(21, (i) {
-      return [
-        joints[i].x - wrist.x,
-        joints[i].y - wrist.y,
-        joints[i].z - wrist.z,
-      ];
-    });
+    // 2b. Adaptive EMA Smoothing pada 21 titik sendi (meredam loncatan/jitter dan anomali jari nyangkut di senar)
+    final joints = _applyLandmarkSmoothing(rawJoints);
 
-    //    b. Scale Invariance: Bagi semua koordinat dengan jarak wrist (0) ke pangkal jari tengah (9 / MCP)
-    final mcp9 = translated[9];
-    double scale = math.sqrt(mcp9[0] * mcp9[0] + mcp9[1] * mcp9[1] + mcp9[2] * mcp9[2]);
-    if (scale < 1e-4) {
-      double maxDist = 0.0;
-      for (final t in translated) {
-        final d = math.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
-        if (d > maxDist) maxDist = d;
-      }
-      scale = maxDist;
-    }
-    if (scale < 1e-4) scale = 1.0;
-
-    // Susun vektor 83-fitur (63 koordinat ternormalisasi + 20 fitur geometri eksplisit,
-    // 100% sinkron dengan extract_landmarks.py)
-    final norm21 = List<List<double>>.generate(21, (i) {
-      return [
-        translated[i][0] / scale,
-        translated[i][1] / scale,
-        translated[i][2] / scale,
-      ];
-    });
-
-    final features = List<double>.filled(83, 0.0);
-    for (int i = 0; i < 21; i++) {
-      features[i * 3] = norm21[i][0];
-      features[i * 3 + 1] = norm21[i][1];
-      features[i * 3 + 2] = norm21[i][2];
-    }
-
-    double cosineAngle(int a0, int a1, int b0, int b1) {
-      final ax = norm21[a1][0] - norm21[a0][0];
-      final ay = norm21[a1][1] - norm21[a0][1];
-      final az = norm21[a1][2] - norm21[a0][2];
-      final bx = norm21[b1][0] - norm21[b0][0];
-      final by = norm21[b1][1] - norm21[b0][1];
-      final bz = norm21[b1][2] - norm21[b0][2];
-      final na = math.sqrt(ax * ax + ay * ay + az * az);
-      final nb = math.sqrt(bx * bx + by * by + bz * bz);
-      if (na < 1e-6 || nb < 1e-6) return 1.0;
-      return ((ax * bx + ay * by + az * bz) / (na * nb)).clamp(-1.0, 1.0);
-    }
-
-    double dist2D(int i, int j) {
-      final dx = norm21[i][0] - norm21[j][0];
-      final dy = norm21[i][1] - norm21[j][1];
-      return math.sqrt(dx * dx + dy * dy);
-    }
-
-    // 5 sudut tekukan sendi (cosinus)
-    features[63] = cosineAngle(1, 2, 2, 4);
-    features[64] = cosineAngle(5, 6, 6, 8);
-    features[65] = cosineAngle(9, 10, 10, 12);
-    features[66] = cosineAngle(13, 14, 14, 16);
-    features[67] = cosineAngle(17, 18, 18, 20);
-
-    // 6 jarak Euclidean 2D antar-ujung jari (kebal noise sumbu-Z)
-    features[68] = dist2D(8, 12);
-    features[69] = dist2D(12, 16);
-    features[70] = dist2D(16, 20);
-    features[71] = dist2D(8, 16);
-    features[72] = dist2D(12, 20);
-    features[73] = dist2D(8, 20);
-
-    // 4 jarak ujung jari ke wrist (0)
-    features[74] = dist2D(8, 0);
-    features[75] = dist2D(12, 0);
-    features[76] = dist2D(16, 0);
-    features[77] = dist2D(20, 0);
-
-    // 5 offset relatif 2D (dx, dy) antar-ujung jari
-    features[78] = norm21[8][0] - norm21[12][0];
-    features[79] = norm21[8][1] - norm21[12][1];
-    features[80] = norm21[12][0] - norm21[16][0];
-    features[81] = norm21[12][1] - norm21[16][1];
-    features[82] = norm21[8][1] - norm21[16][1];
+    // 3. Normalisasi Rigid Palm Scale & Ekstraksi 78 Fitur (identik 100% dengan extract_landmarks.py)
+    final features = LandmarkFeatureExtractor.extract(joints);
 
     // 4. Inferensi Klasifikasi Akord menggunakan Residual MLP (chord_model.tflite)
     final inputDim = _mlpInterpreter!.getInputTensor(0).shape.last;
@@ -309,14 +242,14 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
       anchor: _anchor,
     );
 
-    // 7. Tri-Modal Fusion: Bobot AI (30%) + Geometri Biomekanika (25%) + Posisi Fisik Fretboard (45%)
+    // 7. Tri-Modal Fusion: Prioritaskan Residual MLP 83-fitur (72%) + Geometri (13%) + Fretboard (15%)
     final fusedProbabilities = _ruleEngine.fuseWithMlProbabilities(
       rawProbabilities,
       geoEvaluation.ruleScores,
       fretboardScores: fretboardEvaluation.chordScores,
-      mlWeight: 0.30,
-      ruleWeight: 0.25,
-      fretboardWeight: 0.45,
+      mlWeight: 0.72,
+      ruleWeight: 0.13,
+      fretboardWeight: 0.15,
     );
 
     stopwatch.stop();
@@ -361,6 +294,7 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
       inferenceTimeMs: stopwatch.elapsedMilliseconds.toDouble(),
       timestamp: DateTime.now(),
       fretboardContext: fretboardEvaluation,
+      featureVector: features,
     );
 
     if (isClearWinner) {
@@ -521,6 +455,31 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
     return joints;
   }
 
+  /// EMA smoothing (alpha = 0.65) pada koordinat mentah 21 landmark sebelum normalisasi
+  /// untuk meredam getaran sumbu-Z MediaPipe akibat pantulan senar/fretboard.
+  List<HandJoint> _applyLandmarkSmoothing(List<HandJoint> raw) {
+    final prev = _smoothedJoints;
+    if (prev == null || prev.length != raw.length) {
+      _smoothedJoints = List<HandJoint>.from(raw);
+      return raw;
+    }
+
+    const alpha = 0.65;
+    final smoothed = List<HandJoint>.generate(raw.length, (i) {
+      final r = raw[i];
+      final p = prev[i];
+      return HandJoint(
+        id: r.id,
+        x: alpha * r.x + (1.0 - alpha) * p.x,
+        y: alpha * r.y + (1.0 - alpha) * p.y,
+        z: alpha * r.z + (1.0 - alpha) * p.z,
+      );
+    });
+
+    _smoothedJoints = smoothed;
+    return smoothed;
+  }
+
   @override
   void close() {
     _landmarkInterpreter?.close();
@@ -531,6 +490,7 @@ class TfliteMlpVisionDataSourceImpl implements TfliteMlpVisionDataSource {
     _legacyVisionInterpreter = null;
     _smoother.clear();
     _lastValidResult = null;
+    _smoothedJoints = null;
     _consecutiveNoHandFrames = 0;
   }
 }

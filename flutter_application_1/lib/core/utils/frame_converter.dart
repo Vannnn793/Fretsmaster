@@ -16,12 +16,18 @@ class FrameConverter {
 
   /// Mengubah frame YUV420 menjadi float32 tensor.
   /// [mode] menentukan range normalisasi:
-  ///   MobileNetV2 → [-1.0, 1.0]  (default, dipakai untuk chord_model.tflite baru)
-  ///   Normalized  → [0.0,  1.0]  (model CNN lama)
+  ///   MobileNetV2 → [-1.0, 1.0]
+  ///   Normalized  → [0.0,  1.0]
+  /// [roiLeft], [roiTop], [roiWidth], [roiHeight] mendefinisikan area crop ternormalisasi [0.0..1.0]
+  /// sehingga tangan mendapatkan resolusi penuh 224x224 tanpa terdistorsi background.
   static Float32List? yuv420ToFloat32Tensor(
     CameraImage image,
     int sensorRotation, {
     PreprocessMode mode = PreprocessMode.mobilenet,
+    double roiLeft = 0.0,
+    double roiTop = 0.0,
+    double roiWidth = 1.0,
+    double roiHeight = 1.0,
   }) {
     if (image.planes.length < 3) return null;
 
@@ -44,15 +50,19 @@ class FrameConverter {
     final int uvPixelStride = uPlane.bytesPerPixel ?? 1;
 
     final Float32List out = Float32List(_pixelCount * 3);
-    final double scaleX = dstW / inputSize;
-    final double scaleY = dstH / inputSize;
+    final double safeRoiW = roiWidth.clamp(0.1, 1.0);
+    final double safeRoiH = roiHeight.clamp(0.1, 1.0);
+    final double startX = roiLeft.clamp(0.0, 1.0 - safeRoiW) * dstW;
+    final double startY = roiTop.clamp(0.0, 1.0 - safeRoiH) * dstH;
+    final double scaleX = (safeRoiW * dstW) / inputSize;
+    final double scaleY = (safeRoiH * dstH) / inputSize;
 
     int outIdx = 0;
 
     for (int ty = 0; ty < inputSize; ty++) {
-      final double fy = (ty + 0.5) * scaleY - 0.5;
+      final double fy = startY + (ty + 0.5) * scaleY - 0.5;
       for (int tx = 0; tx < inputSize; tx++) {
-        final double fx = (tx + 0.5) * scaleX - 0.5;
+        final double fx = startX + (tx + 0.5) * scaleX - 0.5;
 
         double rowF, colF;
         switch (sensorRotation) {
