@@ -455,7 +455,7 @@ class _RegisterPageState extends State<RegisterPage> {
                                 isDense: true,
                                 filled: true,
                                 fillColor: AppColors.surface,
-                                hintText: 'http://192.168.100.18:8000/api',
+                                hintText: 'https://fretsmaster-production.up.railway.app/api',
                                 hintStyle: const TextStyle(color: AppColors.textMuted, fontSize: 12),
                                 border: OutlineInputBorder(
                                   borderRadius: BorderRadius.circular(8),
@@ -469,10 +469,10 @@ class _RegisterPageState extends State<RegisterPage> {
                               runSpacing: 6,
                               children: [
                                 ActionChip(
-                                  label: const Text('10.0.171.231 (Wi-Fi Laptop Saat Ini)', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: AppColors.primary)),
+                                  label: const Text('Railway (Production)', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: AppColors.primary)),
                                   backgroundColor: AppColors.surface,
                                   onPressed: () {
-                                    _apiUrlController.text = 'http://10.0.171.231:8000/api';
+                                    _apiUrlController.text = 'https://fretsmaster-production.up.railway.app/api';
                                   },
                                 ),
                                 ActionChip(

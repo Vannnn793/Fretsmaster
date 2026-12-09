@@ -1,7 +1,7 @@
 class AppConstants {
   // API URLs
-  static const String defaultBaseUrl = 'http://10.0.2.2:8000/api'; // Android Emulator
-  static const String fallbackLocalUrl = 'http://localhost:8000/api'; // Web/Desktop/iOS
+  static const String defaultBaseUrl = 'https://fretsmaster-production.up.railway.app/api'; // Production Railway
+  static const String fallbackLocalUrl = 'https://fretsmaster-production.up.railway.app/api';
   
   // Storage Keys
   static const String keyApiBaseUrl = 'fretmaster_api_base_url';
