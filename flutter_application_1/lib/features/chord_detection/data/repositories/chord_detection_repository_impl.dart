@@ -5,6 +5,7 @@ import '../../domain/entities/chord_detection_result.dart';
 import '../../domain/entities/chord_guide.dart';
 import '../../domain/entities/fretboard_context.dart';
 import '../../domain/repositories/chord_detection_repository.dart';
+import '../../domain/services/built_in_chord_guides.dart';
 import '../datasources/chord_detection_remote_data_source.dart';
 import '../datasources/tflite_mlp_vision_data_source.dart';
 
@@ -52,9 +53,13 @@ class ChordDetectionRepositoryImpl implements ChordDetectionRepository {
   Future<Either<Failure, List<ChordGuide>>> getChordGuides() async {
     try {
       final guides = await remoteDataSource.getChordGuides();
-      return Right(guides);
-    } catch (e) {
-      return Left(ServerFailure('Gagal mengambil daftar chord: $e'));
+      if (guides.isNotEmpty) {
+        return Right(guides);
+      }
+      // Fallback ke katalog lokal bila backend belum di-seed
+      return Right(BuiltInChordGuides.all);
+    } catch (_) {
+      return Right(BuiltInChordGuides.all);
     }
   }
 
@@ -64,6 +69,10 @@ class ChordDetectionRepositoryImpl implements ChordDetectionRepository {
       final guide = await remoteDataSource.getChordDetail(name);
       return Right(guide);
     } catch (e) {
+      final fallback = BuiltInChordGuides.get(name);
+      if (fallback != null) {
+        return Right(fallback);
+      }
       return Left(ServerFailure('Gagal mengambil detail chord: $e'));
     }
   }

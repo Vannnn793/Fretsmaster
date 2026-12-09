@@ -16,7 +16,17 @@ class ApiClient {
   });
 
   String get baseUrl {
-    return prefs.getString(AppConstants.keyApiBaseUrl) ?? AppConstants.defaultBaseUrl;
+    final saved = prefs.getString(AppConstants.keyApiBaseUrl);
+    if (saved == null || saved.trim().isEmpty) {
+      return AppConstants.defaultBaseUrl;
+    }
+    // Otomatis migrasikan URL dev lokal lama yang tersimpan di SharedPreferences ke Railway production
+    final isLegacyLocal = saved.contains('10.0.2.2') ||
+        saved.contains('127.0.0.1') ||
+        saved.contains('localhost') ||
+        saved.contains('10.0.171.') ||
+        saved.contains('192.168.');
+    return isLegacyLocal ? AppConstants.defaultBaseUrl : saved;
   }
 
   Future<void> setBaseUrl(String url) async {
